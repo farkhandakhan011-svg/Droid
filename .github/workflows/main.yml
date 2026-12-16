@@ -1,0 +1,244 @@
+
+name: UMA Android RDP - Touch Edition
+
+on:
+  workflow_dispatch:
+
+jobs:
+  android-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Configure Android SDK
+        shell: pwsh
+        run: |
+          $sdk = "$env:RUNNER_TEMP\AndroidSDK"
+          New-Item -ItemType Directory -Force -Path $sdk | Out-Null
+
+          $zip = "$env:TEMP\cmdline-tools.zip"
+          Invoke-WebRequest `
+            "https://dl.google.com/android/repository/commandlinetools-win-13114758_latest.zip" `
+            -OutFile $zip
+
+          Expand-Archive $zip -DestinationPath $sdk -Force
+
+          New-Item -ItemType Directory -Force `
+            "$sdk\cmdline-tools\latest" | Out-Null
+
+          Move-Item "$sdk\cmdline-tools\cmdline-tools\*" `
+            "$sdk\cmdline-tools\latest" -Force
+
+          "ANDROID_HOME=$sdk" >> $env:GITHUB_ENV
+          "$sdk\platform-tools" >> $env:GITHUB_PATH
+          "$sdk\emulator" >> $env:GITHUB_PATH
+          "$sdk\cmdline-tools\latest\bin" >> $env:GITHUB_PATH
+
+      - name: Install Android Emulator
+        shell: pwsh
+        run: |
+          $sdkmanager = "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat"
+
+          1..5 | ForEach-Object {
+            "y" | & $sdkmanager --licenses
+          }
+
+          & $sdkmanager `
+            "platform-tools" `
+            "platforms;android-35" `
+            "emulator" `
+            "system-images;android-35;google_apis;x86_64"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Android SDK installation failed"
+          }
+
+      - name: Create Android Virtual Device
+        shell: pwsh
+        run: |
+          $avdmanager = "$env:ANDROID_HOME\cmdline-tools\latest\bin\avdmanager.bat"
+
+          "no" | & $avdmanager create avd `
+            -n UMA_ANDROID `
+            -k "system-images;android-35;google_apis;x86_64" `
+            -d pixel_6 `
+            --force
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "AVD creation failed"
+          }
+
+      - name: Boot Android Emulator
+        shell: pwsh
+        run: |
+          $emulator = "$env:ANDROID_HOME\emulator\emulator.exe"
+
+          Start-Process $emulator -ArgumentList @(
+            "-avd", "UMA_ANDROID",
+            "-no-window",
+            "-no-audio",
+            "-no-boot-anim",
+            "-gpu", "swiftshader_indirect",
+            "-accel", "off",
+            "-memory", "3072",
+            "-cores", "2"
+          )
+
+          $adb = "$env:ANDROID_HOME\platform-tools\adb.exe"
+          & $adb start-server
+
+          $booted = $false
+
+          for ($i = 0; $i -lt 90; $i++) {
+            Start-Sleep 10
+            $state = & $adb shell getprop sys.boot_completed
+
+            if ($state -match "1") {
+              $booted = $true
+              break
+            }
+          }
+
+          if (-not $booted) {
+            throw "Android emulator failed to boot"
+          }
+
+          & $adb shell settings put system screen_off_timeout 2147483647
+          & $adb shell input keyevent 82
+
+      - name: Install DroidVNC-NG
+        shell: pwsh
+        run: |
+          $apk = "$env:TEMP\droidvnc.apk"
+
+          Invoke-WebRequest `
+            "https://github.com/bk138/droidVNC-NG/releases/download/v2.22.3/droidvnc-ng-2.22.3.apk" `
+            -OutFile $apk
+
+          & adb install -r $apk
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "DroidVNC installation failed"
+          }
+
+          & adb shell cmd appops set `
+            net.christianbeier.droidvnc_ng PROJECT_MEDIA allow
+
+          & adb shell settings put secure `
+            enabled_accessibility_services `
+            net.christianbeier.droidvnc_ng/.InputService
+
+          & adb shell settings put secure accessibility_enabled 1
+
+          & adb shell monkey -p `
+            net.christianbeier.droidvnc_ng 1
+
+          Start-Sleep -Seconds 15
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installer = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest $url -OutFile $installer
+
+          Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installer`" /quiet /norestart" `
+            -Wait
+
+          Remove-Item $installer -Force
+
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          & $ts up `
+            --authkey=$env:TS_AUTHKEY `
+            --hostname=uma-android-$env:GITHUB_RUN_ID
+
+          $ip = $null
+
+          for ($i = 0; $i -lt 30; $i++) {
+            $ip = (& $ts ip -4 | Select-Object -First 1).Trim()
+
+            if ($ip) { break }
+            Start-Sleep 5
+          }
+
+          if (-not $ip) {
+            throw "Tailscale connection failed"
+          }
+
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+      - name: Start Android VNC Service
+        shell: pwsh
+        env:
+          VNC_KEY: ${{ secrets.DROIDVNC_ACCESS_KEY }}
+          VNC_PASS: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          if (-not $env:VNC_KEY -or -not $env:VNC_PASS) {
+            throw "Missing DroidVNC secrets"
+          }
+
+          & adb shell am start-foreground-service `
+            -n net.christianbeier.droidvnc_ng/.MainService `
+            -a net.christianbeier.droidvnc_ng.ACTION_START `
+            --es net.christianbeier.droidvnc_ng.EXTRA_ACCESS_KEY $env:VNC_KEY `
+            --ei net.christianbeier.droidvnc_ng.EXTRA_PORT 5900 `
+            --es net.christianbeier.droidvnc_ng.EXTRA_PASSWORD $env:VNC_PASS `
+            --ez net.christianbeier.droidvnc_ng.EXTRA_VIEW_ONLY false `
+            --ez net.christianbeier.droidvnc_ng.EXTRA_FALLBACK_SCREEN_CAPTURE true
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "VNC service start failed"
+          }
+
+          Start-Sleep 10
+
+      - name: Configure Secure Remote Access
+        shell: pwsh
+        run: |
+          # Forward Android VNC to Windows localhost
+          & adb forward tcp:5901 tcp:5900
+
+          # Expose only through the Tailscale interface
+          netsh interface portproxy delete v4tov4 `
+            listenaddress=$env:TAILSCALE_IP listenport=5901
+
+          netsh interface portproxy add v4tov4 `
+            listenaddress=$env:TAILSCALE_IP `
+            listenport=5901 `
+            connectaddress=127.0.0.1 `
+            connectport=5901
+
+          netsh advfirewall firewall add rule `
+            name="UMA-Android-Tailscale" `
+            dir=in action=allow protocol=TCP `
+            localport=5901 `
+            remoteip=100.64.0.0/10 `
+            profile=any
+
+          Write-Host "ANDROID RDP READY"
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Port: 5901"
+
+      - name: Keep Android RDP Online
+        shell: pwsh
+        run: |
+          Write-Host "================================"
+          Write-Host "UMA ANDROID RDP ACTIVE"
+          Write-Host "Android: Android 15 API 35"
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Port: 5901"
+          Write-Host "================================"
+
+          while ($true) {
+            & adb shell getprop sys.boot_completed
+            Write-Host "UMA Android VM running: $(Get-Date)"
+            Start-Sleep 300
+          }
